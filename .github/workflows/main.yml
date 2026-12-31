@@ -1,0 +1,493 @@
+name: Build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create project files
+        run: |
+          mkdir -p src/main/java/ru/echo src/main/resources
+          cat > pom.xml <<'END_OF_FILE'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>ru.echo</groupId>
+            <artifactId>EchoScythe</artifactId>
+            <version>1.0.0</version>
+            <packaging>jar</packaging>
+            <properties>
+              <maven.compiler.source>21</maven.compiler.source>
+              <maven.compiler.target>21</maven.compiler.target>
+              <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+            </properties>
+            <repositories>
+              <repository>
+                <id>papermc</id>
+                <url>https://repo.papermc.io/repository/maven-public/</url>
+              </repository>
+            </repositories>
+            <dependencies>
+              <dependency>
+                <groupId>io.papermc.paper</groupId>
+                <artifactId>paper-api</artifactId>
+                <!-- поставьте версию вашего сервера -->
+                <version>1.21.11-R0.1-SNAPSHOT</version>
+                <scope>provided</scope>
+              </dependency>
+            </dependencies>
+          </project>
+          END_OF_FILE
+          cat > src/main/resources/plugin.yml <<'END_OF_FILE'
+          name: EchoScythe
+          version: 1.0.0
+          main: ru.echo.EchoScythe
+          api-version: '1.21'
+          commands:
+            echoscythe:
+              description: Выдать Косу Отголосков
+              usage: /echoscythe give [игрок]
+              permission: echoscythe.give
+          permissions:
+            echoscythe.give: { default: op }
+          END_OF_FILE
+          cat > src/main/resources/config.yml <<'END_OF_FILE'
+          passive:
+            every: 4              # каждый N-й удар
+            percent: 30
+          shadow:
+            seconds: 8
+            delay-seconds: 3
+            damage-percent: 50
+            cooldown-seconds: 45
+          rewind:
+            seconds: 4
+            heal-percent: 50
+            rift-damage: 12.0     # 2 = одно сердце
+            cooldown-seconds: 70
+          END_OF_FILE
+          cat > src/main/java/ru/echo/EchoScythe.java <<'END_OF_FILE'
+          package ru.echo;
+
+          import io.papermc.paper.event.player.PrePlayerAttackEntityEvent;
+          import net.kyori.adventure.text.Component;
+          import net.kyori.adventure.text.format.NamedTextColor;
+          import net.kyori.adventure.text.format.TextColor;
+          import net.kyori.adventure.text.format.TextDecoration;
+          import org.bukkit.*;
+          import org.bukkit.attribute.Attribute;
+          import org.bukkit.attribute.AttributeInstance;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.entity.*;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.EventPriority;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.block.Action;
+          import org.bukkit.event.entity.EntityDamageByEntityEvent;
+          import org.bukkit.event.entity.EntityDamageEvent;
+          import org.bukkit.event.player.*;
+          import org.bukkit.inventory.EquipmentSlot;
+          import org.bukkit.inventory.ItemStack;
+          import org.bukkit.inventory.meta.ItemMeta;
+          import org.bukkit.plugin.java.JavaPlugin;
+          import org.bukkit.potion.PotionEffect;
+          import org.bukkit.potion.PotionEffectType;
+          import org.bukkit.scheduler.BukkitRunnable;
+          import org.bukkit.util.Transformation;
+          import org.bukkit.util.Vector;
+          import org.joml.Quaternionf;
+          import org.joml.Vector3f;
+
+          import java.util.*;
+
+          public class EchoScythe extends JavaPlugin implements Listener {
+              private record Moment(long tick, Location at, double health) { }
+
+              private final Map<UUID, Deque<Moment>> history = new HashMap<>(); // последние 5 секунд пути
+              private final Map<UUID, Deque<Long>> swings = new HashMap<>();    // когда игрок бил
+              private final Map<UUID, Integer> hits = new HashMap<>();
+              private final Map<UUID, UUID> charged = new HashMap<>();
+              private final Map<String, Long> cooldowns = new HashMap<>();
+              private final Set<Entity> effects = new HashSet<>();
+              private boolean abilityDamage;
+              private long tick;
+
+              @Override
+              public void onEnable() {
+                  saveDefaultConfig();
+                  getServer().getPluginManager().registerEvents(this, this);
+                  getServer().getScheduler().runTaskTimer(this, this::record, 1L, 1L);
+              }
+
+              @Override
+              public void onDisable() {
+                  effects.forEach(Entity::remove);
+                  effects.clear();
+              }
+
+              private static NamespacedKey key(String name) {
+                  return new NamespacedKey("echoscythe", name);
+              }
+
+              private static boolean isScythe(ItemStack item) {
+                  return item != null && item.hasItemMeta() && item.getItemMeta().hasItemModel()
+                          && key("echo_scythe").equals(item.getItemMeta().getItemModel());
+              }
+
+              private static Component text(String value, int color) {
+                  return Component.text(value).color(TextColor.color(color)).decoration(TextDecoration.ITALIC, false);
+              }
+
+              @Override
+              public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+                  if (!sender.hasPermission("echoscythe.give")) return true;
+                  Player target = args.length >= 2 ? getServer().getPlayer(args[1])
+                          : (sender instanceof Player p ? p : null);
+                  if (args.length == 0 || !args[0].equalsIgnoreCase("give") || target == null) {
+                      sender.sendMessage(Component.text("/echoscythe give [игрок]"));
+                      return true;
+                  }
+                  ItemStack scythe = new ItemStack(Material.NETHERITE_SWORD);
+                  ItemMeta meta = scythe.getItemMeta();
+                  meta.setItemModel(key("echo_scythe"));
+                  meta.displayName(text("Echo Scythe", 0x2ECDC8).decorate(TextDecoration.BOLD));
+                  Component line = text("                              ", 0x148C96).decorate(TextDecoration.STRIKETHROUGH);
+                  meta.lore(List.of(
+                          line,
+                          Component.text("ЛЕГЕНДАРНОЕ ОРУЖИЕ", NamedTextColor.GOLD)
+                                  .decorate(TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false),
+                          Component.empty(),
+                          text("Всё, что вы сделали, повторится.", 0xFFFFFF),
+                          Component.empty(),
+                          text("◆ Пассивно: Эхо удара", 0x2ECDC8),
+                          text("Каждый " + getConfig().getInt("passive.every") + "-й удар повторяется.", 0xFFFFFF),
+                          Component.empty(),
+                          text("◆ Способность: Двойник из прошлого (ПКМ)", 0x2ECDC8),
+                          text("Тень повторяет ваш путь и удары.", 0xFFFFFF),
+                          text("Перезарядка: " + getConfig().getInt("shadow.cooldown-seconds") + " секунд", 0xFFFFFF),
+                          Component.empty(),
+                          text("◆ Способность: Отмотка (Шифт + ПКМ)", 0x2ECDC8),
+                          text("Возврат в прошлое, за вами остаётся разлом.", 0xFFFFFF),
+                          text("Перезарядка: " + getConfig().getInt("rewind.cooldown-seconds") + " секунд", 0xFFFFFF),
+                          line));
+                  meta.setUnbreakable(true);
+                  scythe.setItemMeta(meta);
+                  target.getInventory().addItem(scythe);
+                  return true;
+              }
+
+              // ---------- память о прошлом ----------
+              private void record() {
+                  tick++;
+                  for (Player p : getServer().getOnlinePlayers()) {
+                      if (p.isDead() || !p.getInventory().contains(Material.NETHERITE_SWORD)
+                              && !isScythe(p.getInventory().getItemInOffHand())) continue;
+                      Deque<Moment> past = history.computeIfAbsent(p.getUniqueId(), id -> new ArrayDeque<>());
+                      if (!past.isEmpty() && past.peekLast().at().getWorld() != p.getWorld()) past.clear();
+                      past.addLast(new Moment(tick, p.getLocation(), p.getHealth()));
+                      while (past.size() > 120) past.removeFirst();
+                  }
+              }
+
+              private Moment momentAt(UUID id, long when) {
+                  Deque<Moment> past = history.get(id);
+                  if (past == null) return null;
+                  Moment found = null;
+                  for (Moment m : past) {
+                      if (found == null || m.tick() <= when) found = m;
+                  }
+                  return found;
+              }
+
+              // ---------- удары ----------
+              private void swing(Player p) {
+                  Deque<Long> list = swings.computeIfAbsent(p.getUniqueId(), id -> new ArrayDeque<>());
+                  if (!list.isEmpty() && tick - list.peekLast() < 10) return;
+                  list.addLast(tick);
+                  while (list.size() > 20) list.removeFirst();
+              }
+
+              @EventHandler(ignoreCancelled = true)
+              public void onPreAttack(PrePlayerAttackEntityEvent e) {
+                  Player p = e.getPlayer();
+                  if (!isScythe(p.getInventory().getItemInMainHand())) return;
+                  swing(p);
+                  if (p.getAttackCooldown() >= 0.9f) charged.put(p.getUniqueId(), e.getAttacked().getUniqueId());
+                  else charged.remove(p.getUniqueId());
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onHit(EntityDamageByEntityEvent e) {
+                  if (abilityDamage || e.getCause() != EntityDamageEvent.DamageCause.ENTITY_ATTACK) return;
+                  if (!(e.getDamager() instanceof Player p) || !(e.getEntity() instanceof LivingEntity victim)
+                          || !isScythe(p.getInventory().getItemInMainHand())) return;
+                  if (!charged.remove(p.getUniqueId(), victim.getUniqueId())) return;
+                  int count = hits.merge(p.getUniqueId(), 1, Integer::sum);
+                  if (count < getConfig().getInt("passive.every")) return;
+                  hits.put(p.getUniqueId(), 0);
+                  double amount = e.getFinalDamage() * getConfig().getDouble("passive.percent") / 100;
+                  later(() -> {
+                      if (!valid(p, victim)) return;
+                      slash(victim.getLocation().add(0, victim.getHeight() / 2, 0));
+                      hurt(victim, amount, p);
+                  }, 20);
+              }
+
+              // ---------- использование ----------
+              @EventHandler
+              public void onUse(PlayerInteractEvent e) {
+                  Action a = e.getAction();
+                  if (e.getHand() != EquipmentSlot.HAND || !isScythe(e.getItem())) return;
+                  if (a == Action.LEFT_CLICK_AIR) swing(e.getPlayer());
+                  if (a != Action.RIGHT_CLICK_AIR && a != Action.RIGHT_CLICK_BLOCK) return;
+                  if (a == Action.RIGHT_CLICK_BLOCK && !e.getPlayer().isSneaking()
+                          && e.getClickedBlock().getType().isInteractable()) return;
+                  use(e.getPlayer());
+              }
+
+              @EventHandler
+              public void onUseEntity(PlayerInteractEntityEvent e) {
+                  if (e.getHand() == EquipmentSlot.HAND && !e.isCancelled()
+                          && isScythe(e.getPlayer().getInventory().getItemInMainHand())) use(e.getPlayer());
+              }
+
+              private void use(Player p) {
+                  if (p.isSneaking()) {
+                      Moment past = momentAt(p.getUniqueId(), tick - getConfig().getInt("rewind.seconds") * 20L);
+                      if (past == null || tick - past.tick() < 20 || past.at().getWorld() != p.getWorld()) {
+                          p.sendActionBar(text("Прошлое ещё слишком короткое", 0xFFFFFF));
+                      } else if (ready(p, "rewind")) {
+                          rewind(p, past);
+                      }
+                  } else {
+                      Moment past = momentAt(p.getUniqueId(), tick - getConfig().getInt("shadow.delay-seconds") * 20L);
+                      if (past == null) p.sendActionBar(text("Прошлое ещё слишком короткое", 0xFFFFFF));
+                      else if (ready(p, "shadow")) shadow(p);
+                  }
+              }
+
+              private boolean ready(Player p, String ability) {
+                  String k = p.getUniqueId() + ability;
+                  long now = System.currentTimeMillis();
+                  long left = cooldowns.getOrDefault(k, 0L) - now;
+                  if (left > 0) {
+                      p.sendActionBar(text("Перезарядка: " + (left / 1000 + 1) + " с", 0xFFFFFF));
+                      return false;
+                  }
+                  cooldowns.put(k, now + getConfig().getInt(ability + ".cooldown-seconds") * 1000L);
+                  return true;
+              }
+
+              private boolean valid(Player owner, Entity e) {
+                  if (!(e instanceof LivingEntity) || e instanceof ArmorStand || e.equals(owner) || e.isDead()) return false;
+                  if (e instanceof Player p) {
+                      return owner.getWorld().getPVP() && p.getGameMode() != GameMode.CREATIVE
+                              && p.getGameMode() != GameMode.SPECTATOR;
+                  }
+                  return true;
+              }
+
+              private boolean hurt(LivingEntity t, double amount, Player source) {
+                  double before = t.getHealth() + t.getAbsorptionAmount();
+                  t.setNoDamageTicks(0);
+                  abilityDamage = true;
+                  try {
+                      t.damage(amount, source);
+                  } finally {
+                      abilityDamage = false;
+                  }
+                  return t.getHealth() + t.getAbsorptionAmount() < before;
+              }
+
+              // ---------- эффекты ----------
+              private static Transformation size(float s) {
+                  return new Transformation(new Vector3f(), new Quaternionf(), new Vector3f(s, s, s), new Quaternionf());
+              }
+
+              private ItemDisplay spawn(Location at, String model, float scale) {
+                  ItemStack item = new ItemStack(Material.PAPER);
+                  ItemMeta meta = item.getItemMeta();
+                  meta.setItemModel(key(model));
+                  item.setItemMeta(meta);
+                  Location flat = at.clone();
+                  flat.setYaw(0);
+                  flat.setPitch(0);
+                  ItemDisplay display = at.getWorld().spawn(flat, ItemDisplay.class, d -> {
+                      d.setItemStack(item);
+                      d.setPersistent(false);
+                      d.setTeleportDuration(2);
+                      d.setBrightness(new Display.Brightness(15, 15));
+                      d.setTransformation(size(scale));
+                  });
+                  effects.add(display);
+                  return display;
+              }
+
+              private void grow(ItemDisplay d, float scale, int ticks) {
+                  later(() -> {
+                      if (!d.isValid()) return;
+                      d.setInterpolationDelay(0);
+                      d.setInterpolationDuration(ticks);
+                      d.setTransformation(size(scale));
+                  }, 2);
+              }
+
+              private void later(Runnable r, long ticks) {
+                  getServer().getScheduler().runTaskLater(this, r, ticks);
+              }
+
+              private void remove(Entity e) {
+                  effects.remove(e);
+                  e.remove();
+              }
+
+              private void slash(Location at) {
+                  ItemDisplay d = spawn(at, "slash", 0.4f);
+                  d.setBillboard(Display.Billboard.CENTER);
+                  grow(d, 1.3f, 5);
+                  later(() -> remove(d), 10);
+                  at.getWorld().playSound(at, Sound.ENTITY_PLAYER_ATTACK_SWEEP, 1f, 0.6f);
+              }
+
+              // ---------- ПКМ: двойник ----------
+              private void shadow(Player p) {
+                  World w = p.getWorld();
+                  UUID id = p.getUniqueId();
+                  long delay = getConfig().getInt("shadow.delay-seconds") * 20L;
+                  int duration = getConfig().getInt("shadow.seconds") * 20;
+                  Location start = momentAt(id, tick - delay).at();
+                  ItemDisplay ghost = spawn(start.clone().add(0, 0.5, 0), "ghost", 1f);
+                  w.playSound(start, Sound.BLOCK_BEACON_ACTIVATE, 1f, 1.8f);
+
+                  new BukkitRunnable() {
+                      int age = 0;
+                      long lastSwing = tick - delay;
+
+                      @Override
+                      public void run() {
+                          Moment past = momentAt(id, tick - delay);
+                          if (++age > duration || !p.isOnline() || p.isDead() || past == null
+                                  || past.at().getWorld() != w || p.getWorld() != w) {
+                              remove(ghost);
+                              cancel();
+                              return;
+                          }
+                          Location at = past.at().clone().add(0, 0.5, 0);
+                          at.setPitch(0);
+                          ghost.teleport(at);
+                          ghost.setRotation(past.at().getYaw(), 0);
+                          if (age % 8 == 0) {
+                              ItemDisplay print = spawn(past.at().clone().add(0, 0.03, 0), "footprint", 0.8f);
+                              print.setRotation(past.at().getYaw(), 0);
+                              later(() -> remove(print), 40);
+                          }
+                          // повторяем удары, сделанные delay тиков назад
+                          for (long when : swings.getOrDefault(id, new ArrayDeque<>())) {
+                              if (when <= lastSwing || when > tick - delay) continue;
+                              lastSwing = when;
+                              strike(p, past.at());
+                          }
+                      }
+                  }.runTaskTimer(this, 0L, 1L);
+              }
+
+              private void strike(Player owner, Location from) {
+                  Vector look = from.getDirection().setY(0).normalize();
+                  AttributeInstance attack = owner.getAttribute(Attribute.ATTACK_DAMAGE);
+                  double amount = (attack == null ? 8 : attack.getValue()) * getConfig().getDouble("shadow.damage-percent") / 100;
+                  slash(from.clone().add(look.clone().multiply(1.3)).add(0, 1.1, 0));
+                  for (Entity e : from.getWorld().getNearbyEntities(from, 3, 2, 3)) {
+                      if (!valid(owner, e)) continue;
+                      Vector to = e.getLocation().toVector().subtract(from.toVector()).setY(0);
+                      if (to.length() > 3 || to.lengthSquared() > 0.5 && to.normalize().dot(look) < 0.3) continue;
+                      hurt((LivingEntity) e, amount, owner);
+                      return;
+                  }
+              }
+
+              // ---------- Шифт + ПКМ: отмотка ----------
+              private void rewind(Player p, Moment past) {
+                  UUID id = p.getUniqueId();
+                  World w = p.getWorld();
+                  Location now = p.getLocation();
+                  // путь от прошлой точки до нынешней
+                  List<Location> path = new ArrayList<>();
+                  Location previous = past.at();
+                  path.add(previous);
+                  for (Moment m : history.get(id)) {
+                      if (m.tick() <= past.tick() || m.at().getWorld() != w) continue;
+                      if (m.at().distanceSquared(previous) >= 1.0) {
+                          previous = m.at();
+                          path.add(previous);
+                      }
+                  }
+                  double missing = Math.max(0, past.health() - p.getHealth());
+                  ItemDisplay clock = spawn(now.clone().add(0, 0.1, 0), "clock", 1.5f);
+                  grow(clock, 0.2f, 12);
+                  later(() -> remove(clock), 16);
+
+                  p.leaveVehicle();
+                  p.teleport(past.at());
+                  p.setFallDistance(0);
+                  double max = p.getAttribute(Attribute.MAX_HEALTH).getValue();
+                  p.setHealth(Math.min(max, p.getHealth() + missing * getConfig().getDouble("rewind.heal-percent") / 100));
+                  history.get(id).clear();
+                  w.playSound(past.at(), Sound.BLOCK_BEACON_DEACTIVATE, 1.5f, 1.8f);
+                  w.playSound(past.at(), Sound.ENTITY_ENDERMAN_TELEPORT, 1f, 0.6f);
+                  ItemDisplay arrive = spawn(past.at().clone().add(0, 0.1, 0), "clock", 0.2f);
+                  grow(arrive, 1.5f, 10);
+                  later(() -> remove(arrive), 16);
+
+                  List<ItemDisplay> rifts = new ArrayList<>();
+                  for (Location point : path) rifts.add(spawn(point.clone().add(0, 0.9, 0), "rift", 0.9f));
+                  Set<UUID> hit = new HashSet<>();
+                  new BukkitRunnable() {
+                      int age = 0;
+
+                      @Override
+                      public void run() {
+                          if (++age > 80) {
+                              rifts.forEach(EchoScythe.this::remove);
+                              cancel();
+                              return;
+                          }
+                          if (age % 2 != 0) return;
+                          for (Location point : path) {
+                              for (Entity e : w.getNearbyEntities(point.clone().add(0, 1, 0), 0.9, 1.2, 0.9)) {
+                                  if (!valid(p, e) || !hit.add(e.getUniqueId())) continue;
+                                  LivingEntity t = (LivingEntity) e;
+                                  if (hurt(t, getConfig().getDouble("rewind.rift-damage"), p)) {
+                                      t.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 60, 2));
+                                  }
+                              }
+                          }
+                      }
+                  }.runTaskTimer(this, 0L, 1L);
+              }
+
+              @EventHandler
+              public void onDeath(org.bukkit.event.entity.PlayerDeathEvent e) {
+                  history.remove(e.getPlayer().getUniqueId());
+                  swings.remove(e.getPlayer().getUniqueId());
+              }
+
+              @EventHandler
+              public void onQuit(PlayerQuitEvent e) {
+                  UUID id = e.getPlayer().getUniqueId();
+                  history.remove(id);
+                  swings.remove(id);
+                  hits.remove(id);
+                  charged.remove(id);
+              }
+          }
+          END_OF_FILE
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: mvn -B package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EchoScythe
+          path: target/EchoScythe-*.jar
